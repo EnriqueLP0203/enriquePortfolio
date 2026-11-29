@@ -1,0 +1,11 @@
+# Saltos de línea uniformes (LF) en todos los sistemas operativos.
+# Evita diferencias entre Windows y los agentes Linux de los pipelines.
+* text=auto eol=lf
+
+# Archivos binarios
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.zip binary

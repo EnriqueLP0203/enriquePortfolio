@@ -25,3 +25,8 @@ dist-ssr
 
 # Reportes de pruebas
 coverage
+
+# Reportes de Playwright
+test-results
+playwright-report
+blob-report
