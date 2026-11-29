@@ -1,7 +1,9 @@
 {
   "name": "enriqueportfolio",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "Portafolio web de Enrique Castillo Rodríguez: proyectos, habilidades y contacto.",
+  "author": "Enrique Castillo Rodríguez",
   "type": "module",
   "scripts": {
     "dev": "vite",
