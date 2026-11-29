@@ -26,12 +26,27 @@ test.describe('smoke', { tag: '@smoke' }, () => {
     await expect(page.getByText('CODING PROJECTS')).toBeVisible()
   })
 
-  test('no hay errores de JavaScript ni recursos propios rotos', async ({ page, baseURL }) => {
+  test('responde con las cabeceras de seguridad requeridas', async ({ page }) => {
+    const response = await page.goto('/')
+    const headers = await response.allHeaders()
+
+    expect(headers['content-security-policy']).toContain("default-src 'self'")
+    expect(headers['content-security-policy']).toContain("frame-ancestors 'none'")
+    expect(headers['x-content-type-options']).toBe('nosniff')
+    expect(headers['x-frame-options']).toBe('DENY')
+    expect(headers['referrer-policy']).toBe('strict-origin-when-cross-origin')
+  })
+
+  test('no hay errores de JavaScript, recursos rotos ni bloqueos de CSP', async ({ page, baseURL }) => {
     const pageErrors = []
     const brokenResources = []
+    const cspViolations = []
     const origin = new URL(baseURL).origin
 
     page.on('pageerror', (error) => pageErrors.push(error.message))
+    page.on('console', (message) => {
+      if (message.text().includes('Content Security Policy')) cspViolations.push(message.text())
+    })
     page.on('response', (response) => {
       if (response.url().startsWith(origin) && response.status() >= 400) {
         brokenResources.push(`${response.status()} ${response.url()}`)
@@ -43,5 +58,6 @@ test.describe('smoke', { tag: '@smoke' }, () => {
 
     expect(pageErrors).toEqual([])
     expect(brokenResources).toEqual([])
+    expect(cspViolations).toEqual([])
   })
 })

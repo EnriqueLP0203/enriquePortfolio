@@ -1,0 +1,17 @@
+# Configuración de gitleaks: detección de secretos en el código y el historial.
+# Se usa como compuerta de seguridad en los pipelines de liberación.
+title = "Detección de secretos - portafolio"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Archivos generados o sin riesgo de contener secretos"
+paths = [
+  '''pnpm-lock\.yaml''',
+  '''(^|/)dist/''',
+  '''(^|/)coverage/''',
+  '''(^|/)playwright-report/''',
+  '''(^|/)test-results/''',
+  '''\.(png|jpe?g|webp|svg|ico)$''',
+]
