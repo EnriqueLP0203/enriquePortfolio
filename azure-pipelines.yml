@@ -1,0 +1,153 @@
+# ════════════════════════════════════════════════════════════════════════════
+# PILOTO DOCUMENTADO (NO EJECUTADO) — Azure DevOps / Azure Pipelines
+# Caso U4-T3-C04 · Comparación de plataformas de liberación
+#
+# Mismo flujo que GitHub Actions, GitLab CI/CD y Jenkins: build único →
+# compuertas → staging → Go/No-Go → producción. Usa el script compartido
+# scripts/deploy-vercel.sh.
+#
+# Configuración requerida en Azure DevOps:
+#   - Pipelines → Library → grupo de variables "vercel-release" con
+#     VERCEL_TOKEN y VERCEL_AUTOMATION_BYPASS_SECRET como secretos (o vinculado
+#     a Azure Key Vault), más VERCEL_ORG_ID y VERCEL_PROJECT_ID.
+#   - Pipelines → Environments: "staging" y "production". En "production",
+#     Approvals and checks → Approvals (decisión Go/No-Go con aprobadores).
+#   - Rollback: volver a ejecutar la etapa Production de una ejecución
+#     anterior (usa el artefacto publicado en esa ejecución, sin recompilar).
+#   - Nota: en organizaciones nuevas el job paralelo gratuito hospedado por
+#     Microsoft se solicita por formulario y puede tardar varios días hábiles.
+# ════════════════════════════════════════════════════════════════════════════
+
+trigger:
+  branches:
+    include: [main, release/*]
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: vercel-release
+  - name: PNPM_VERSION
+    value: '10'
+  - name: PLAYWRIGHT_IMAGE
+    value: mcr.microsoft.com/playwright:v1.65.1-noble
+  - name: PRODUCTION_URL
+    value: https://portfolio-release-lab.vercel.app
+
+stages:
+  # ─────────────────────────────── 1. BUILD ───────────────────────────────
+  - stage: Build
+    displayName: Build y artefacto versionado
+    jobs:
+      - job: build
+        steps:
+          - task: NodeTool@0
+            inputs: { versionSpec: '22.x' }
+          - script: |
+              npm install -g "pnpm@$(PNPM_VERSION)"
+              pnpm install --frozen-lockfile
+              pnpm build
+              pnpm package
+              echo "##vso[task.setvariable variable=VERSION;isOutput=true]$(node -p "require('./artifacts/manifest.json').version")"
+              echo "##vso[task.setvariable variable=ARTIFACT;isOutput=true]$(node -p "require('./artifacts/manifest.json').artifact")"
+            name: meta
+            displayName: Compilar y empaquetar
+          - publish: artifacts
+            artifact: release-artifact
+
+  # ─────────────────────────── 2. COMPUERTAS ──────────────────────────────
+  - stage: Gates
+    displayName: Compuertas de calidad, seguridad y accesibilidad
+    dependsOn: Build
+    variables:
+      ARTIFACT: $[ stageDependencies.Build.build.outputs['meta.ARTIFACT'] ]
+    jobs:
+      - job: calidad
+        steps:
+          - script: |
+              npm install -g "pnpm@$(PNPM_VERSION)"
+              pnpm install --frozen-lockfile
+              pnpm lint
+              pnpm test:coverage
+      - job: seguridad
+        steps:
+          - checkout: self
+            fetchDepth: 0
+          - script: |
+              docker run --rm -v "$(Build.SourcesDirectory):/repo" -w /repo \
+                zricethezav/gitleaks:v8.24.3 git --config .gitleaks.toml --redact --verbose .
+            displayName: Detección de secretos (historial completo)
+          - script: |
+              npm install -g "pnpm@$(PNPM_VERSION)"
+              pnpm audit:deps
+            displayName: Auditoría de dependencias
+      - job: accesibilidad
+        container: $[ variables.PLAYWRIGHT_IMAGE ]
+        steps:
+          - download: current
+            artifact: release-artifact
+          - script: |
+              npm install -g "pnpm@$(PNPM_VERSION)"
+              pnpm install --frozen-lockfile
+              mkdir -p artifacts dist
+              cp $(Pipeline.Workspace)/release-artifact/* artifacts/
+              pnpm verify:artifact "artifacts/$(ARTIFACT)"
+              tar -xzf "artifacts/$(ARTIFACT)" -C dist
+              pnpm test:a11y
+
+  # ─────────────────────────── 3. STAGING ─────────────────────────────────
+  - stage: Staging
+    dependsOn: [Build, Gates]
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    variables:
+      VERSION: $[ stageDependencies.Build.build.outputs['meta.VERSION'] ]
+      ARTIFACT: $[ stageDependencies.Build.build.outputs['meta.ARTIFACT'] ]
+    jobs:
+      - deployment: deploy_staging
+        environment: staging
+        container: $[ variables.PLAYWRIGHT_IMAGE ]
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - script: |
+                    npm install -g "pnpm@$(PNPM_VERSION)"
+                    pnpm install --frozen-lockfile
+                    mkdir -p artifacts && cp $(Pipeline.Workspace)/release-artifact/* artifacts/
+                    bash scripts/deploy-vercel.sh "artifacts/$(ARTIFACT)" staging
+                    BASE_URL="$(cat deploy-url.txt)" EXPECTED_VERSION="$(VERSION)" pnpm test:smoke
+                  env:
+                    VERCEL_TOKEN: $(VERCEL_TOKEN)
+                    VERCEL_AUTOMATION_BYPASS_SECRET: $(VERCEL_AUTOMATION_BYPASS_SECRET)
+
+  # ─────────────── 4. PRODUCCIÓN (aprobación en el environment) ───────────
+  - stage: Production
+    dependsOn: [Build, Staging]
+    condition: and(succeeded(), or(eq(variables['Build.SourceBranch'], 'refs/heads/main'), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/')))
+    variables:
+      VERSION: $[ stageDependencies.Build.build.outputs['meta.VERSION'] ]
+      ARTIFACT: $[ stageDependencies.Build.build.outputs['meta.ARTIFACT'] ]
+    jobs:
+      - deployment: deploy_production
+        environment: production   # Approvals and checks = decisión Go/No-Go
+        container: $[ variables.PLAYWRIGHT_IMAGE ]
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - script: |
+                    npm install -g "pnpm@$(PNPM_VERSION)"
+                    pnpm install --frozen-lockfile
+                    mkdir -p artifacts && cp $(Pipeline.Workspace)/release-artifact/* artifacts/
+                    bash scripts/deploy-vercel.sh "artifacts/$(ARTIFACT)" production
+                    BASE_URL="$(cat deploy-url.txt)" EXPECTED_VERSION="$(VERSION)" pnpm test:smoke
+                    BASE_URL="$(PRODUCTION_URL)" EXPECTED_VERSION="$(VERSION)" VERCEL_AUTOMATION_BYPASS_SECRET="" pnpm test:smoke
+                  env:
+                    VERCEL_TOKEN: $(VERCEL_TOKEN)
+                    VERCEL_AUTOMATION_BYPASS_SECRET: $(VERCEL_AUTOMATION_BYPASS_SECRET)
