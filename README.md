@@ -75,6 +75,8 @@ build + artefacto ─┬─ compuerta de calidad (lint, pruebas unitarias)
                               │
                      despliegue a staging + smoke test
                               │
+       verificación de gobernanza (production exige revisor)
+                              │
                    aprobación Go/No-Go (revisor requerido)
                               │
           despliegue a producción + smoke test + tag y release

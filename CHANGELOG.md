@@ -7,6 +7,19 @@ y el proyecto sigue [Semantic Versioning 2.0.0](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-11-29
+
+### Added
+- Verificación automática de gobernanza: el pipeline de liberación y el de
+  rollback fallan si el entorno `production` no exige la aprobación de un
+  revisor (decisión Go/No-Go).
+
+### Fixed
+- Incidente de gobernanza en la liberación 1.1.0: llegó a producción sin
+  aprobación Go/No-Go porque la regla de revisores requeridos del entorno
+  `production` no estaba guardada. Se configuró la regla y se agregó el control
+  automático anterior para evitar que se repita.
+
 ## [1.1.0] - 2026-11-29
 
 Primera versión liberada mediante el pipeline trazable: build único, compuertas
@@ -47,6 +60,7 @@ liberación trazable (caso U4-T3-C04).
 - Modales para proyectos sin vista previa o sin repositorio público.
 - Navegación con `react-router-dom` y estilos con Tailwind CSS 4.
 
-[Unreleased]: https://github.com/EnriqueLP0203/enriquePortfolio/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/EnriqueLP0203/enriquePortfolio/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/EnriqueLP0203/enriquePortfolio/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/EnriqueLP0203/enriquePortfolio/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/EnriqueLP0203/enriquePortfolio/releases/tag/v1.0.0

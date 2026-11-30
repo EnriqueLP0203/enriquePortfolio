@@ -281,11 +281,41 @@ jobs:
             echo "- Smoke test: aprobado"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # ─────────────── 6. APROBACIÓN GO/NO-GO Y PRODUCCIÓN ───────────────────
+  # ──────────── 6. VERIFICACIÓN DE GOBERNANZA (antes de producción) ─────────────
+  # Falla si el entorno production no exige aprobación de un revisor. Evita que
+  # una configuración incompleta permita liberar sin decisión Go/No-Go.
+  governance:
+    name: Verificación de gobernanza
+    runs-on: ubuntu-latest
+    needs: build
+    if: >-
+      needs.build.outputs.released == 'false' &&
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
+    permissions:
+      actions: read
+    steps:
+      - name: Verificar que production exige aprobación Go/No-Go
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ENV_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/environments/production")
+          REVIEWERS=$(echo "$ENV_JSON" | jq -r '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]? | (.reviewer.login // .reviewer.slug)] | join(", ")')
+          if [ -z "$REVIEWERS" ]; then
+            echo "::error::El entorno production no tiene revisores requeridos. No se permite liberar sin aprobación Go/No-Go."
+            exit 1
+          fi
+          {
+            echo "### Gobernanza"
+            echo "- Entorno \`production\` protegido con aprobación obligatoria."
+            echo "- Revisores requeridos: ${REVIEWERS}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ─────────────── 7. APROBACIÓN GO/NO-GO Y PRODUCCIÓN ───────────────────
   deploy-production:
     name: Producción (requiere aprobación Go/No-Go)
     runs-on: ubuntu-latest
-    needs: [build, deploy-staging]
+    needs: [build, deploy-staging, governance]
     if: >-
       needs.build.outputs.released == 'false' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
