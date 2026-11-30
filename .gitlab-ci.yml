@@ -1,0 +1,235 @@
+# Pipeline de liberación web en GitLab CI/CD (plan Free).
+#
+# Mismo flujo que GitHub Actions (.github/workflows/release.yml) y Jenkins
+# (Jenkinsfile): build único → compuertas → staging → Go/No-Go → producción.
+#
+# Diferencias por usar el plan Free de GitLab:
+#   - "Protected environments" y "Deployment approvals" son de pago, por lo que
+#     la decisión Go/No-Go es un job manual (when: manual) en producción.
+#   - El rollback usa la función nativa de GitLab: Operate → Environments →
+#     production → "Rollback environment" (vuelve a ejecutar el despliegue de
+#     una versión anterior con su propio artefacto y su smoke test).
+#
+# Variables requeridas (Settings → CI/CD → Variables):
+#   VERCEL_TOKEN, VERCEL_AUTOMATION_BYPASS_SECRET   enmascaradas y protegidas
+#   VERCEL_ORG_ID, VERCEL_PROJECT_ID                visibles
+# La rama release/* debe estar protegida para recibir las variables protegidas.
+
+workflow:
+  name: 'Liberación web · $CI_COMMIT_REF_NAME'
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH =~ /^release\//
+
+stages:
+  - build
+  - compuertas
+  - staging
+  - produccion
+  - registro
+
+variables:
+  PNPM_VERSION: "10"
+  PLAYWRIGHT_IMAGE: mcr.microsoft.com/playwright:v1.65.1-noble
+  PRODUCTION_URL: https://portfolio-release-lab.vercel.app
+
+default:
+  image: node:22
+
+.pnpm:
+  before_script:
+    - npm install -g "pnpm@${PNPM_VERSION}"
+    - pnpm config set store-dir .pnpm-store
+    - pnpm install --frozen-lockfile
+  cache:
+    key:
+      files: [pnpm-lock.yaml]
+    paths: [.pnpm-store]
+
+.solo-ramas:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - when: on_success
+
+# ─────────────────────────────── 1. BUILD ───────────────────────────────
+build:
+  stage: build
+  extends: .pnpm
+  script:
+    - pnpm build
+    - pnpm package
+    - VERSION=$(node -p "require('./artifacts/manifest.json').version")
+    - ARTIFACT=$(node -p "require('./artifacts/manifest.json').artifact")
+    - SHA256=$(node -p "require('./artifacts/manifest.json').sha256")
+    - |
+      if [ -n "$(git ls-remote --tags origin "refs/tags/v${VERSION}")" ]; then
+        RELEASED=true
+        echo "AVISO: la versión v${VERSION} ya existe. Producción no se permitirá hasta incrementar la versión (SemVer)."
+      else
+        RELEASED=false
+      fi
+    - |
+      awk -v v="$VERSION" '
+        index($0, "## [" v "]") == 1 { found = 1; next }
+        found && /^## \[/ { exit }
+        found { print }
+      ' CHANGELOG.md > artifacts/release-notes.md
+      [ -s artifacts/release-notes.md ] || echo "Versión ${VERSION}" > artifacts/release-notes.md
+    - printf 'VERSION=%s\nARTIFACT=%s\nSHA256=%s\nRELEASED=%s\n' "$VERSION" "$ARTIFACT" "$SHA256" "$RELEASED" > build.env
+    - cat build.env
+  artifacts:
+    name: "release-artifact-$CI_COMMIT_SHORT_SHA"
+    paths: [artifacts/]
+    reports:
+      dotenv: build.env
+    expire_in: 30 days
+
+# ─────────────────────── 2. COMPUERTA DE CALIDAD ───────────────────────
+calidad:
+  stage: compuertas
+  extends: .pnpm
+  needs: []
+  script:
+    - pnpm lint
+    - pnpm test:coverage
+  coverage: '/All files[^|]*\|[^|]*\s+([\d\.]+)/'
+  artifacts:
+    when: always
+    paths: [coverage/]
+    expire_in: 7 days
+
+# ─────────────────────── 3. COMPUERTA DE SEGURIDAD ──────────────────────
+# Escaneo del historial COMPLETO de Git en cada ejecución (GIT_DEPTH: 0).
+seguridad:secretos:
+  stage: compuertas
+  needs: []
+  image:
+    name: zricethezav/gitleaks:v8.24.3
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - 'echo "Commits a revisar en el historial completo: $(git rev-list --count HEAD)"'
+    - gitleaks git --config .gitleaks.toml --redact --verbose --report-format json --report-path gitleaks-report.json .
+  artifacts:
+    when: always
+    paths: [gitleaks-report.json]
+    expire_in: 7 days
+
+seguridad:dependencias:
+  stage: compuertas
+  needs: []
+  script:
+    - npm install -g "pnpm@${PNPM_VERSION}"
+    - pnpm audit:deps
+
+# ───────────────────── 4. COMPUERTA DE ACCESIBILIDAD ────────────────────
+accesibilidad:
+  stage: compuertas
+  image: $PLAYWRIGHT_IMAGE
+  extends: .pnpm
+  needs: [build]
+  script:
+    - pnpm verify:artifact "artifacts/${ARTIFACT}"
+    - mkdir -p dist && tar -xzf "artifacts/${ARTIFACT}" -C dist
+    - pnpm test:a11y
+  artifacts:
+    when: always
+    paths: [playwright-report/]
+    reports:
+      junit: test-results/e2e-junit.xml
+    expire_in: 7 days
+
+# ─────────────────────────── 5. STAGING ────────────────────────────────
+staging:
+  stage: staging
+  image: $PLAYWRIGHT_IMAGE
+  extends: [.pnpm, .solo-ramas]
+  needs: [build, calidad, "seguridad:secretos", "seguridad:dependencias", accesibilidad]
+  environment:
+    name: staging
+    url: $STAGING_URL
+    deployment_tier: staging
+  script:
+    - |
+      for name in VERCEL_TOKEN VERCEL_AUTOMATION_BYPASS_SECRET VERCEL_ORG_ID VERCEL_PROJECT_ID; do
+        if [ -z "$(printenv "$name")" ]; then
+          echo "ERROR: falta la variable $name (¿la rama está protegida?)"; exit 1
+        fi
+      done
+      echo "Variables de despliegue disponibles (las secretas aparecen enmascaradas)."
+    - bash scripts/deploy-vercel.sh "artifacts/${ARTIFACT}" staging
+    - echo "STAGING_URL=$(cat deploy-url.txt)" > deploy.env
+    - BASE_URL="$(cat deploy-url.txt)" EXPECTED_VERSION="$VERSION" pnpm test:smoke
+  artifacts:
+    when: always
+    paths: [playwright-report/]
+    reports:
+      dotenv: deploy.env
+      junit: test-results/e2e-junit.xml
+    expire_in: 7 days
+
+# ─────────────── 6. GO/NO-GO (MANUAL) Y PRODUCCIÓN ─────────────────────
+# Pulsar "play" en este job es la decisión Go. Queda registrado quién lo ejecutó.
+produccion:
+  stage: produccion
+  image: $PLAYWRIGHT_IMAGE
+  extends: .pnpm
+  needs: [build, staging]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_BRANCH =~ /^release\//
+      when: manual
+      allow_failure: false
+  resource_group: produccion
+  environment:
+    name: production
+    url: $PRODUCTION_URL
+    deployment_tier: production
+  script:
+    - 'echo "Decisión Go registrada por ${GITLAB_USER_NAME} (@${GITLAB_USER_LOGIN}) el $(date -u +%Y-%m-%dT%H:%M:%SZ)"'
+    - |
+      # Versión inmutable: si el tag ya existe, solo se permite volver a desplegar
+      # el MISMO commit (caso del rollback nativo de GitLab).
+      TAG_SHA=$(git ls-remote --tags origin "refs/tags/v${VERSION}" "refs/tags/v${VERSION}^{}" | tail -n1 | cut -f1)
+      if [ -n "$TAG_SHA" ] && [ "$TAG_SHA" != "$CI_COMMIT_SHA" ]; then
+        echo "ERROR: la versión v${VERSION} ya fue liberada desde otro commit. Incrementa la versión (SemVer)."
+        exit 1
+      fi
+    - bash scripts/deploy-vercel.sh "artifacts/${ARTIFACT}" production
+    - BASE_URL="$(cat deploy-url.txt)" EXPECTED_VERSION="$VERSION" pnpm test:smoke
+    - BASE_URL="$PRODUCTION_URL" EXPECTED_VERSION="$VERSION" VERCEL_AUTOMATION_BYPASS_SECRET="" pnpm test:smoke
+  artifacts:
+    when: always
+    paths: [playwright-report/]
+    reports:
+      junit: test-results/e2e-junit.xml
+    expire_in: 30 days
+
+# ─────────────────────── 7. REGISTRO DE LA VERSIÓN ──────────────────────
+release:
+  stage: registro
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  needs: [build, produccion]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_BRANCH =~ /^release\//
+  variables:
+    GLAB_ENABLE_CI_AUTOLOGIN: "true"
+  script:
+    - |
+      if glab release view "v${VERSION}" > /dev/null 2>&1; then
+        echo "El release v${VERSION} ya existe; no se vuelve a crear (versión inmutable)."
+        exit 0
+      fi
+    - glab release create "v${VERSION}" artifacts/*.tar.gz artifacts/*.sha256 artifacts/manifest.json
+        --ref "$CI_COMMIT_SHA"
+        --name "v${VERSION}"
+        --notes-file artifacts/release-notes.md
+        --use-package-registry
