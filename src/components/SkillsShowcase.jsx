@@ -18,7 +18,6 @@ export default function SkillsShowcase() {
 
     const updateIndicator = () => {
       const count = skills.length;
-      const styles = getComputedStyle(tabList);
       const paddingLeft = 0;
       const paddingRight = 0;
       const available = tabList.clientWidth - paddingLeft - paddingRight;
