@@ -228,7 +228,15 @@ release:
         echo "El release v${VERSION} ya existe; no se vuelve a crear (versión inmutable)."
         exit 0
       fi
-    - glab release create "v${VERSION}" artifacts/*.tar.gz artifacts/*.sha256 artifacts/manifest.json
+    # GitLab Releases no acepta "+" (metadatos de build de SemVer) en el nombre
+    # de los assets: se publican copias con "-" sin modificar el artefacto original.
+    - mkdir -p release-assets
+    - |
+      for f in artifacts/*.tar.gz artifacts/*.sha256 artifacts/manifest.json; do
+        cp "$f" "release-assets/$(basename "$f" | tr '+' '-')"
+      done
+      ls -l release-assets
+    - glab release create "v${VERSION}" release-assets/*
         --ref "$CI_COMMIT_SHA"
         --name "v${VERSION}"
         --notes-file artifacts/release-notes.md
