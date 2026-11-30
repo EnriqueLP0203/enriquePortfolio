@@ -10,7 +10,12 @@ export default function Proyets() {
   return (
     <div className="flex flex-col items-center justify-center mt-20">
       <div className="flex justify-start w-full px-6">
-        <button type="button" className={pillButton} onClick={() => navigate("/")}>
+        <button
+          type="button"
+          className={pillButton}
+          onClick={() => navigate("/")}
+          aria-label="Volver al inicio"
+        >
           <CircleArrowLeft className="w-6 h-6" aria-hidden="true" />
         </button>
       </div>
