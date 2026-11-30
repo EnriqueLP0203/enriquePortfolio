@@ -33,3 +33,6 @@ blob-report
 
 # Artefactos de liberación
 artifacts
+
+.vercel
+.env*

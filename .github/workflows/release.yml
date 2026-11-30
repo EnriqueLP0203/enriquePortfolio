@@ -1,0 +1,398 @@
+# Pipeline de liberación web: build → compuertas → staging → Go/No-Go → producción.
+#
+# Flujo equivalente en GitLab CI/CD (.gitlab-ci.yml) y Jenkins (Jenkinsfile).
+# Configuración requerida en GitHub (Settings → Environments):
+#   staging     secretos VERCEL_TOKEN, VERCEL_AUTOMATION_BYPASS_SECRET
+#   production  los mismos secretos + revisores requeridos (aprobación Go/No-Go)
+#   variables del repositorio: VERCEL_ORG_ID, VERCEL_PROJECT_ID
+name: Liberación web
+
+on:
+  push:
+    branches: [main, 'release/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: liberacion-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '22'
+  PNPM_VERSION: '10'
+
+jobs:
+  # ─────────────────────────────── 1. BUILD ───────────────────────────────
+  build:
+    name: Build y artefacto versionado
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      artifact: ${{ steps.meta.outputs.artifact }}
+      sha256: ${{ steps.meta.outputs.sha256 }}
+      released: ${{ steps.released.outputs.released }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Instalar pnpm
+        run: npm install -g pnpm@${{ env.PNPM_VERSION }}
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Compilar
+        run: pnpm build
+
+      - name: Empaquetar artefacto inmutable
+        run: pnpm package
+
+      - name: Leer metadatos del artefacto
+        id: meta
+        run: |
+          {
+            echo "version=$(jq -r .version artifacts/manifest.json)"
+            echo "artifact=$(jq -r .artifact artifacts/manifest.json)"
+            echo "sha256=$(jq -r .sha256 artifacts/manifest.json)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Comprobar si la versión ya fue liberada
+        id: released
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" > /dev/null; then
+            echo "released=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::La versión v${VERSION} ya existe. Producción se omitirá hasta incrementar la versión (SemVer)."
+          else
+            echo "released=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publicar artefacto del pipeline
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-artifact
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Resumen
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARTIFACT: ${{ steps.meta.outputs.artifact }}
+          SHA256: ${{ steps.meta.outputs.sha256 }}
+        run: |
+          {
+            echo "### Artefacto"
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Versión | \`${VERSION}\` |"
+            echo "| Archivo | \`${ARTIFACT}\` |"
+            echo "| SHA-256 | \`${SHA256}\` |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ─────────────────────── 2. COMPUERTA DE CALIDAD ───────────────────────
+  quality:
+    name: Compuerta de calidad
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Instalar pnpm
+        run: npm install -g pnpm@${{ env.PNPM_VERSION }}
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Análisis estático (ESLint)
+        run: pnpm lint
+
+      - name: Pruebas unitarias con cobertura
+        if: ${{ !cancelled() }}
+        run: pnpm test:coverage
+
+      - name: Publicar reporte de cobertura
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: coverage/
+          if-no-files-found: ignore
+
+  # ─────────────────────── 3. COMPUERTA DE SEGURIDAD ──────────────────────
+  security:
+    name: Compuerta de seguridad
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Detección de secretos (gitleaks)
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+      - uses: actions/setup-node@v5
+        if: ${{ !cancelled() }}
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Instalar pnpm
+        if: ${{ !cancelled() }}
+        run: npm install -g pnpm@${{ env.PNPM_VERSION }}
+
+      - name: Auditoría de dependencias (alta/crítica bloquea)
+        if: ${{ !cancelled() }}
+        run: pnpm audit:deps
+
+  # ───────────────────── 4. COMPUERTA DE ACCESIBILIDAD ────────────────────
+  accessibility:
+    name: Compuerta de accesibilidad (WCAG 2.2 AA)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Instalar pnpm
+        run: npm install -g pnpm@${{ env.PNPM_VERSION }}
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Descargar artefacto
+        uses: actions/download-artifact@v8
+        with:
+          name: release-artifact
+          path: artifacts/
+
+      - name: Extraer el artefacto (se prueba lo mismo que se desplegará)
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: |
+          pnpm verify:artifact "artifacts/${ARTIFACT}"
+          mkdir -p dist
+          tar -xzf "artifacts/${ARTIFACT}" -C dist
+
+      - name: Instalar navegador
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Pruebas de accesibilidad con axe-core
+        run: pnpm test:a11y
+
+      - name: Publicar reporte de accesibilidad
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: a11y-report
+          path: playwright-report/
+          if-no-files-found: ignore
+
+  # ─────────────────────────── 5. STAGING ────────────────────────────────
+  deploy-staging:
+    name: Despliegue a staging
+    runs-on: ubuntu-latest
+    needs: [build, quality, security, accessibility]
+    if: github.event_name != 'pull_request'
+    environment:
+      name: staging
+      url: ${{ steps.deploy.outputs.url }}
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Instalar pnpm
+        run: npm install -g pnpm@${{ env.PNPM_VERSION }}
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Verificar secretos del entorno
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          for name in VERCEL_TOKEN VERCEL_AUTOMATION_BYPASS_SECRET; do
+            if [ -z "${!name}" ]; then
+              echo "::error::El secreto ${name} no está configurado en el entorno staging"
+              exit 1
+            fi
+          done
+          echo "Secretos disponibles en el entorno staging (GitHub los enmascara en el registro)."
+
+      - name: Descargar artefacto
+        uses: actions/download-artifact@v8
+        with:
+          name: release-artifact
+          path: artifacts/
+
+      - name: Desplegar en staging (preview)
+        id: deploy
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+        run: |
+          bash scripts/deploy-vercel.sh "artifacts/${ARTIFACT}" staging
+          echo "url=$(cat deploy-url.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar navegador
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Smoke test en staging
+        env:
+          BASE_URL: ${{ steps.deploy.outputs.url }}
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: pnpm test:smoke
+
+      - name: Publicar reporte del smoke test
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-staging-report
+          path: playwright-report/
+          if-no-files-found: ignore
+
+      - name: Resumen
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          {
+            echo "### Staging"
+            echo "- Versión: \`${VERSION}\`"
+            echo "- SHA-256 desplegado: \`${SHA256}\`"
+            echo "- URL: ${URL}"
+            echo "- Smoke test: aprobado"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ─────────────── 6. APROBACIÓN GO/NO-GO Y PRODUCCIÓN ───────────────────
+  deploy-production:
+    name: Producción (requiere aprobación Go/No-Go)
+    runs-on: ubuntu-latest
+    needs: [build, deploy-staging]
+    if: >-
+      needs.build.outputs.released == 'false' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL || steps.deploy.outputs.url }}
+    concurrency:
+      group: produccion
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Instalar pnpm
+        run: npm install -g pnpm@${{ env.PNPM_VERSION }}
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Descargar artefacto (el mismo que se validó en staging)
+        uses: actions/download-artifact@v8
+        with:
+          name: release-artifact
+          path: artifacts/
+
+      - name: Desplegar en producción
+        id: deploy
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+        run: |
+          bash scripts/deploy-vercel.sh "artifacts/${ARTIFACT}" production
+          echo "url=$(cat deploy-url.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar navegador
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Smoke test en producción
+        env:
+          BASE_URL: ${{ steps.deploy.outputs.url }}
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: pnpm test:smoke
+
+      - name: Smoke test en el dominio público
+        if: vars.PRODUCTION_URL != ''
+        env:
+          BASE_URL: ${{ vars.PRODUCTION_URL }}
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+        run: pnpm test:smoke
+
+      - name: Rollback automático si el smoke test falla
+        if: failure() && steps.deploy.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+        run: |
+          PREVIOUS=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName -q '.[0].tagName')
+          if [ -z "$PREVIOUS" ]; then
+            echo "::error::No existe una versión anterior publicada para restaurar."
+            exit 1
+          fi
+          echo "::warning::Restaurando ${PREVIOUS} por fallo del smoke test en producción."
+          gh release download "$PREVIOUS" --pattern '*.tar.gz' --pattern '*.sha256' --dir rollback
+          bash scripts/deploy-vercel.sh rollback/*.tar.gz production
+          echo "### Rollback automático a ${PREVIOUS}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Registrar la liberación (tag y GitHub Release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          awk -v v="$VERSION" '
+            index($0, "## [" v "]") == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          [ -s release-notes.md ] || echo "Versión ${VERSION}" > release-notes.md
+          gh release create "v${VERSION}" artifacts/* \
+            --target "$GITHUB_SHA" \
+            --title "v${VERSION}" \
+            --notes-file release-notes.md
+
+      - name: Publicar reporte del smoke test
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-production-report
+          path: playwright-report/
+          if-no-files-found: ignore
+
+      - name: Resumen
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          {
+            echo "### Producción"
+            echo "- Versión liberada: \`v${VERSION}\`"
+            echo "- SHA-256 (idéntico a staging): \`${SHA256}\`"
+            echo "- URL: ${URL}"
+            echo "- Aprobado por: revisores del entorno production (ver historial de despliegues)"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,103 @@
+# Rollback manual de producción a una versión publicada anteriormente.
+#
+# Restaura el artefacto exacto de un GitHub Release (no recompila), verifica su
+# checksum, lo despliega y comprueba con el smoke test que la versión publicada
+# sea la solicitada. Requiere la misma aprobación que una liberación normal.
+name: Rollback de producción
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versión a restaurar, sin la "v" (ejemplo: 1.1.0)'
+        required: true
+        type: string
+      reason:
+        description: 'Motivo del rollback (queda registrado)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: produccion
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '22'
+  PNPM_VERSION: '10'
+
+jobs:
+  rollback:
+    name: Rollback a v${{ inputs.version }}
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL || steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Instalar pnpm
+        run: npm install -g pnpm@${{ env.PNPM_VERSION }}
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Descargar el artefacto publicado
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release download "v${VERSION}" \
+            --pattern '*.tar.gz' --pattern '*.sha256' --pattern 'manifest.json' \
+            --dir artifacts
+          ls -l artifacts
+
+      - name: Desplegar la versión anterior en producción
+        id: deploy
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+        run: |
+          bash scripts/deploy-vercel.sh artifacts/*.tar.gz production
+          echo "url=$(cat deploy-url.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar navegador
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Smoke test de la versión restaurada
+        env:
+          BASE_URL: ${{ steps.deploy.outputs.url }}
+          EXPECTED_VERSION: ${{ inputs.version }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: pnpm test:smoke
+
+      - name: Smoke test en el dominio público
+        if: vars.PRODUCTION_URL != ''
+        env:
+          BASE_URL: ${{ vars.PRODUCTION_URL }}
+          EXPECTED_VERSION: ${{ inputs.version }}
+        run: pnpm test:smoke
+
+      - name: Registro del rollback
+        if: ${{ !cancelled() }}
+        env:
+          VERSION: ${{ inputs.version }}
+          REASON: ${{ inputs.reason }}
+          URL: ${{ steps.deploy.outputs.url }}
+          OUTCOME: ${{ job.status }}
+        run: |
+          {
+            echo "### Rollback de producción"
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Versión restaurada | \`v${VERSION}\` |"
+            echo "| Motivo | ${REASON} |"
+            echo "| Solicitado por | @${GITHUB_ACTOR} |"
+            echo "| Fecha (UTC) | $(date -u +%Y-%m-%dT%H:%M:%SZ) |"
+            echo "| URL | ${URL} |"
+            echo "| Resultado | ${OUTCOME} |"
+          } >> "$GITHUB_STEP_SUMMARY"

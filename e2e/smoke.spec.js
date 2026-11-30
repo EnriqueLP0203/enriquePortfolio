@@ -61,11 +61,11 @@ test.describe('smoke', { tag: '@smoke' }, () => {
     expect(cspViolations).toEqual([])
   })
 
-  test('publica la versión esperada', async ({ request }) => {
+  test('publica la versión esperada', async ({ page }) => {
     // Solo aplica en entornos desplegados, donde el pipeline indica la versión.
     test.skip(!process.env.EXPECTED_VERSION, 'EXPECTED_VERSION no definida')
 
-    const response = await request.get('/version.json')
+    const response = await page.request.get('/version.json')
     expect(response.ok()).toBe(true)
 
     const buildInfo = await response.json()

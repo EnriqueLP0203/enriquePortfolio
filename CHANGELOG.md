@@ -7,6 +7,16 @@ y el proyecto sigue [Semantic Versioning 2.0.0](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Added
+- Pruebas unitarias con Vitest y reporte de cobertura (compuerta de calidad).
+- Smoke tests y pruebas de accesibilidad WCAG 2.2 AA con Playwright y axe-core.
+- Política de seguridad (`SECURITY.md`), detección de secretos con gitleaks,
+  auditoría de dependencias y cabeceras HTTP de seguridad.
+- Artefacto versionado e inmutable con checksum SHA-256 y `version.json`.
+- Pipeline de liberación en GitHub Actions con staging, aprobación Go/No-Go,
+  producción, registro de releases y rollback automático y manual.
+- Regla de reescritura para que las rutas de la SPA funcionen al acceder directamente.
+
 ## [1.0.0] - 2026-11-29
 
 Primera versión formal del portafolio. Se toma como línea base para el flujo de
